@@ -482,7 +482,13 @@ async fn enter_redraw_loop(
 	expect_responses: bool
 ) -> Result<(), Box<dyn Error>> {
 	let mut app_focused = true;
-	let mut kitty_z_idx = i32::MIN;
+	// Each redraw places its images one z-index above the previous ones (so that we can show the
+	// new ones before removing the old ones, to avoid flashing). We start just above `i32::MIN /
+	// 2` because, per the kitty graphics protocol, anything below that is drawn *underneath* cell
+	// backgrounds, and some terminals (e.g. cmux's embedded ghostty) paint an opaque background
+	// over the whole grid, which hides the pages entirely. Anything in `i32::MIN / 2..0` is still
+	// drawn underneath text, which is what we want.
+	let mut kitty_z_idx = i32::MIN / 2;
 
 	loop {
 		let mut needs_redraw = true;

@@ -4,6 +4,7 @@
 - Added keybindings (`0`/`$`) to scroll to left or right side of zoomed-in image ([#131](https://github.com/itsjunetime/tdf/pull/131), thank you [@IshDeshpa](https://github.com/IshDeshpa)!)
 - Fixed issue with images clearing/flashing after displaying a certain number on kitty
 - Added support for password-protected (encrypted) documents; tdf now prompts for the password when one is needed
+- Fixed pages being invisible on kitty-protocol terminals that paint an opaque background over the grid (e.g. cmux), by no longer placing images underneath cell backgrounds
 - (Internal) decreased runtime footprint of tokio runtime
 
 # v0.5.0
