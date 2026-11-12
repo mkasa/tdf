@@ -1,7 +1,7 @@
 use std::{borrow::Cow, io::stdout, num::NonZeroUsize};
 
 use crossterm::{
-	event::{Event, KeyCode, KeyModifiers, MouseEventKind},
+	event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
 	execute,
 	terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode}
 };
@@ -42,7 +42,24 @@ pub struct Tui {
 	is_kitty: bool,
 	tmux_placeholders: bool,
 	render_generation: u64,
-	zoom: Option<Zoom>
+	zoom: Option<Zoom>,
+	// Set while the document is encrypted and we're waiting on the user to unlock it
+	password_prompt: Option<PasswordPrompt>
+}
+
+struct PasswordPrompt {
+	input: String,
+	state: PasswordState
+}
+
+#[derive(PartialEq)]
+enum PasswordState {
+	// The first time we're asking
+	Asking,
+	// The last password they gave us was wrong
+	Incorrect,
+	// We've sent the password off to the renderer and are waiting to hear what it thinks
+	Checking
 }
 
 #[derive(Default)]
@@ -206,7 +223,8 @@ impl Tui {
 			is_kitty,
 			tmux_placeholders,
 			render_generation: 0,
-			zoom: None
+			zoom: None,
+			password_prompt: None
 		}
 	}
 
@@ -526,6 +544,11 @@ impl Tui {
 
 		let mut img_area = full_layout.page_area;
 
+		if let Some(ref prompt) = self.password_prompt {
+			Self::render_password_prompt(frame, img_area, prompt);
+			return KittyDisplay::ClearImages;
+		}
+
 		let size = frame.area();
 		if size == self.last_render.rect {
 			// If we haven't resized (and haven't used the Rect as a way to mark that we need to
@@ -706,6 +729,121 @@ impl Tui {
 		}
 	}
 
+	fn render_password_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &PasswordPrompt) {
+		const LABEL: &str = "Password: ";
+		const MAX_WIDTH: u16 = 48;
+		// 5 lines of content and the top & bottom borders
+		const HEIGHT: u16 = 7;
+
+		// Since we may be drawing over where pages were being shown before a reload
+		frame.render_widget(Clear, area);
+
+		let [popup_area] = Layout::horizontal([Constraint::Length(MAX_WIDTH.min(area.width))])
+			.flex(Flex::Center)
+			.areas(area);
+		let [popup_area] = Layout::vertical([Constraint::Length(HEIGHT.min(area.height))])
+			.flex(Flex::Center)
+			.areas(popup_area);
+
+		let block = Block::new()
+			.title(" Password required ")
+			.padding(Padding::horizontal(1))
+			.borders(Borders::ALL)
+			.border_set(border::ROUNDED)
+			.border_style(Color::Blue);
+		let inner = block.inner(popup_area);
+
+		let status = match prompt.state {
+			PasswordState::Asking => Line::styled("This document is encrypted.", Color::Cyan),
+			PasswordState::Incorrect =>
+				Line::styled("Incorrect password, please try again.", Color::Red),
+			PasswordState::Checking => Line::styled("Unlocking...", Color::Cyan)
+		};
+
+		// Never show the password itself, and if it's too long to fit, just show as much as we can
+		// so that the cursor always stays visible
+		let max_stars = usize::from(inner.width).saturating_sub(LABEL.len() + 1);
+		let stars = "*".repeat(prompt.input.chars().count().min(max_stars));
+		let cursor = if prompt.state == PasswordState::Checking {
+			""
+		} else {
+			"_"
+		};
+
+		let text = Text::from(vec![
+			status,
+			Line::default(),
+			Line::from(vec![
+				Span::styled(LABEL, Style::new().fg(Color::Blue)),
+				Span::raw(stars),
+				Span::raw(cursor),
+			]),
+			Line::default(),
+			Line::styled("enter: unlock, esc: quit", Color::DarkGray),
+		]);
+
+		frame.render_widget(block, popup_area);
+		frame.render_widget(Paragraph::new(text), inner);
+	}
+
+	/// Start asking the user for the password to the document. `retry` should be true if they've
+	/// already given us a password and it turned out to be incorrect.
+	pub fn prompt_for_password(&mut self, retry: bool) {
+		self.password_prompt = Some(PasswordPrompt {
+			input: String::new(),
+			state: if retry {
+				PasswordState::Incorrect
+			} else {
+				PasswordState::Asking
+			}
+		});
+		self.last_render.rect = Rect::default();
+	}
+
+	// While we're asking for a password, nothing else can be interacted with, since there's no
+	// document to interact with yet.
+	fn handle_password_event(&mut self, ev: &Event) -> Option<InputAction> {
+		let prompt = self.password_prompt.as_mut()?;
+
+		let key = match ev {
+			Event::Key(key) => key,
+			Event::Resize(_, _) => return Some(InputAction::Redraw),
+			_ => return None
+		};
+
+		// Windows also sends us events for keys being released, and we don't want to count those
+		if key.kind == KeyEventKind::Release {
+			return None;
+		}
+
+		let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+		match key.code {
+			KeyCode::Esc => Some(InputAction::QuitApp),
+			KeyCode::Char('c') if ctrl => Some(InputAction::QuitApp),
+			// everything past here edits or submits the password, which we don't want happening
+			// while we're still checking the last one they gave us
+			_ if prompt.state == PasswordState::Checking => None,
+			KeyCode::Char('u') if ctrl => {
+				prompt.input.clear();
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Char(_) if ctrl => None,
+			KeyCode::Char(c) => {
+				prompt.input.push(c);
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Backspace => {
+				prompt.input.pop();
+				Some(InputAction::Redraw)
+			}
+			KeyCode::Enter => {
+				prompt.state = PasswordState::Checking;
+				Some(InputAction::Password(std::mem::take(&mut prompt.input)))
+			}
+			_ => None
+		}
+	}
+
 	fn render_loading_in(frame: &mut Frame<'_>, area: Rect) {
 		const LOADING_STR: &str = "Loading...";
 		let inner_space =
@@ -751,6 +889,10 @@ impl Tui {
 	}
 
 	pub fn set_n_pages(&mut self, n_pages: usize) {
+		// If we get this, the document is readable, so we must be done with any password stuff
+		if self.password_prompt.take().is_some() {
+			self.last_render.rect = Rect::default();
+		}
 		fill_default(&mut self.rendered, n_pages);
 		self.page = self.page.min(n_pages - 1);
 	}
@@ -892,6 +1034,10 @@ impl Tui {
 			// Make sure we re-render
 			*rect = Rect::default();
 			InputAction::JumpingToPage(new_page)
+		}
+
+		if self.password_prompt.is_some() {
+			return self.handle_password_event(ev);
 		}
 
 		let can_zoom = self.is_kitty && self.zoom.is_some();
@@ -1306,6 +1452,7 @@ pub enum InputAction {
 	Redraw,
 	JumpingToPage(usize),
 	Search(String),
+	Password(String),
 	QuitApp,
 	Invert,
 	Rotate,

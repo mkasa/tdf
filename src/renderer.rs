@@ -18,6 +18,8 @@ pub enum RenderNotif {
 	JumpToPage(usize),
 	PageNeedsReRender(usize),
 	Search(String),
+	/// The password the user entered in response to [`RenderInfo::PasswordRequired`]
+	Password(String),
 	SwitchFitOrFill(FitOrFill),
 	SetRenderScale(f32),
 	Reload,
@@ -35,7 +37,16 @@ pub enum RenderError {
 pub enum RenderInfo {
 	NumPages(usize),
 	Page(PageInfo),
-	SearchResults { page_num: usize, num_results: usize },
+	SearchResults {
+		page_num: usize,
+		num_results: usize
+	},
+	/// The document is encrypted and we need the user to give us a password (through
+	/// [`RenderNotif::Password`]) before we can do anything with it. `retry` is true if we're
+	/// asking again because the last password they gave us was wrong.
+	PasswordRequired {
+		retry: bool
+	},
 	Reloaded
 }
 
@@ -79,6 +90,71 @@ pub fn fill_default<T: Default>(vec: &mut Vec<T>, size: usize) {
 	vec.resize_with(size, T::default);
 }
 
+enum Unlock {
+	/// The document is ready to be read from
+	Ready,
+	/// The file changed while we were waiting for a password, so it needs to be opened again
+	Reload,
+	/// The main thread is gone; there's nothing left to do
+	Disconnected
+}
+
+/// If `doc` is encrypted, ask the main thread for passwords until one of them works. Blocks until
+/// the document is unlocked (or until we're told to do something else, as detailed by [`Unlock`]).
+fn unlock_doc(
+	doc: &mut Document,
+	password: &mut Option<String>,
+	sender: &Sender<Result<RenderInfo, RenderError>>,
+	receiver: &Receiver<RenderNotif>,
+	preserved_area: &mut Option<Rect>,
+	pending_jump: &mut Option<usize>
+) -> Result<Unlock, SendError<Result<RenderInfo, RenderError>>> {
+	match doc.needs_password() {
+		Ok(true) => (),
+		Ok(false) => return Ok(Unlock::Ready),
+		Err(e) => {
+			// We can't tell if it's encrypted, so just carry on and let whatever needs to fail
+			// later on do so
+			sender.send(Err(RenderError::Doc(e)))?;
+			return Ok(Unlock::Ready);
+		}
+	}
+
+	// If we've already unlocked this document before (e.g. we're just reloading it), then try what
+	// worked last time before bothering the user
+	if let Some(pw) = password.as_deref()
+		&& matches!(doc.authenticate(pw), Ok(true))
+	{
+		return Ok(Unlock::Ready);
+	}
+
+	let mut retry = false;
+	loop {
+		sender.send(Ok(RenderInfo::PasswordRequired { retry }))?;
+
+		let attempt = loop {
+			match receiver.recv() {
+				Err(_) => return Ok(Unlock::Disconnected),
+				Ok(RenderNotif::Password(pw)) => break pw,
+				Ok(RenderNotif::Reload) => return Ok(Unlock::Reload),
+				// We still want to remember these for once we get going
+				Ok(RenderNotif::Area(area)) => *preserved_area = Some(area),
+				Ok(RenderNotif::JumpToPage(page)) => *pending_jump = Some(page),
+				// and nothing else makes sense for a document we can't read yet
+				Ok(_) => ()
+			}
+		};
+
+		// An `Err` here means the password couldn't be passed to mupdf at all (e.g. it contains a
+		// NUL byte), which means it's not the right one either.
+		if matches!(doc.authenticate(&attempt), Ok(true)) {
+			*password = Some(attempt);
+			return Ok(Unlock::Ready);
+		}
+		retry = true;
+	}
+}
+
 // this function has to be sync (non-async) because the mupdf::Document needs to be held during
 // most of it, but that's basically just a wrapper around `*c_void` cause it's just a binding to C
 // code, so it's !Send and thus can't be held across await points. So we can't call any of the
@@ -117,6 +193,13 @@ pub fn start_rendering(
 	let mut render_scale = 1.0_f32;
 	let mut generation = 0_u64;
 
+	// The password that last successfully unlocked the document, so that we don't have to ask the
+	// user again every time the document is reloaded
+	let mut password = None;
+	// If we're told to jump to a page while we're still waiting for the password, we need to
+	// remember that for once we can actually start rendering
+	let mut pending_jump = None;
+
 	let mut need_rerender = VecDeque::new();
 
 	#[cfg(windows)]
@@ -149,7 +232,20 @@ pub fn start_rendering(
 					}
 				}
 			}
-			Ok(d) => {
+			Ok(mut d) => {
+				match unlock_doc(
+					&mut d,
+					&mut password,
+					&sender,
+					&receiver,
+					&mut preserved_area,
+					&mut pending_jump
+				)? {
+					Unlock::Ready => (),
+					Unlock::Reload => continue 'reload,
+					Unlock::Disconnected => return Ok(())
+				}
+
 				if stored_doc.is_some() {
 					sender.send(Ok(RenderInfo::Reloaded))?;
 				}
@@ -182,7 +278,7 @@ pub fn start_rendering(
 		// then we can split at that page and render at both sides of it
 		let mut rendered = Vec::new();
 		fill_default::<PrevRender>(&mut rendered, n_pages.get());
-		let mut start_point = 0;
+		let mut start_point = pending_jump.take().map_or(0, |p| p.min(n_pages.get() - 1));
 
 		// This is kinda a weird way of doing this, but if we get a notification that the area
 		// changed, we want to start re-rending all of the pages, but we don't want to reload the
@@ -242,6 +338,8 @@ pub fn start_rendering(
 							start_point = page;
 							continue 'render_pages;
 						}
+						// We only care about this while waiting for a document to be unlocked
+						RenderNotif::Password(_) => (),
 						RenderNotif::PageNeedsReRender(page) => {
 							rendered[page].successful = false;
 							need_rerender.push_back(page);

@@ -503,6 +503,8 @@ async fn enter_redraw_loop(
 								to_converter.send(ConverterMsg::GoToPage(page))?;
 							},
 							InputAction::Search(term) => to_renderer.send(RenderNotif::Search(term))?,
+							InputAction::Password(password) =>
+								to_renderer.send(RenderNotif::Password(password))?,
 							InputAction::Invert => {
 								tui.advance_render_generation();
 								to_renderer.send(RenderNotif::Invert)?;
@@ -545,6 +547,7 @@ async fn enter_redraw_loop(
 							tui.got_num_results_on_page(info.page_num, info.result_rects.len());
 							to_converter.send(ConverterMsg::AddImg(info))?;
 						},
+						RenderInfo::PasswordRequired { retry } => tui.prompt_for_password(retry),
 						RenderInfo::Reloaded => tui.set_msg(MessageSetting::Some(BottomMessage::Reloaded)),
 						RenderInfo::SearchResults { page_num, num_results } =>
 							tui.got_num_results_on_page(page_num, num_results),

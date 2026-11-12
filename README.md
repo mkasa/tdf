@@ -12,6 +12,7 @@ Designed to be performant, very responsive, and work well with even very large P
 - Hot reloading
 - Responsive details about rendering/search progress
 - Reactive layout
+- Password-protected documents (you'll be prompted for the password)
 
 ## Installation
 

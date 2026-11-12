@@ -22,7 +22,11 @@ pub fn handle_renderer_msg(
 		}
 		Ok(RenderInfo::Page(info)) => to_converter_tx.send(ConverterMsg::AddImg(info)).unwrap(),
 		// We can ignore the these variants 'cause they're only used to send info to the TUI
-		Ok(RenderInfo::Reloaded | RenderInfo::SearchResults { .. }) => (),
+		Ok(
+			RenderInfo::Reloaded
+			| RenderInfo::SearchResults { .. }
+			| RenderInfo::PasswordRequired { .. }
+		) => (),
 		Err(e) => panic!("Got error from renderer: {e:?}")
 	}
 }
