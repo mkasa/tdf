@@ -38,9 +38,7 @@ use ratatui_image::{
 use tdf::{
 	PrerenderLimit,
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
-	kitty::{
-		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
-	},
+	kitty::{DisplayErr, DisplayErrSource, display_kitty_images, do_shms_work, run_action},
 	renderer::{self, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif},
 	tui::{BottomMessage, InputAction, MessageSetting, Tui}
 };
@@ -211,6 +209,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		.then(|| {
 			flexi_logger::Logger::try_with_env()
 				.map_err(|e| WrappedErr(format!("Couldn't create initial logger: {e}").into()))?
+				.format(flexi_logger::detailed_format)
 				.log_to_file(FileSpec::try_from("./debug.log").map_err(|e| {
 					WrappedErr(format!("Couldn't create FileSpec for logger: {e}").into())
 				})?)
@@ -588,17 +587,28 @@ async fn enter_redraw_loop(
 		}
 
 		if needs_redraw {
-			let mut to_display = KittyDisplay::NoChange;
-
 			execute!(stdout().lock(), BeginSynchronizedUpdate)?;
-			let draw_result = term.draw(|f| {
-				to_display = tui.render(f, &main_area, font_size);
-			});
 
-			if let Err(e) = draw_result {
+			// This is `Terminal::draw`, taken apart: we render the frame here, but leave it up to
+			// `display_kitty_images` to decide when it actually gets written to the terminal (see
+			// its `flush_frame` parameter for why).
+			if let Err(e) = term.autoresize() {
 				execute!(stdout().lock(), EndSynchronizedUpdate)?;
 				return Err(e.into());
 			}
+			let to_display = {
+				let mut frame = term.get_frame();
+				tui.render(&mut frame, &main_area, font_size)
+			};
+
+			let mut frame_flushed = false;
+			let mut flush_frame = || {
+				if frame_flushed {
+					return Ok(());
+				}
+				frame_flushed = true;
+				term.flush()
+			};
 
 			let mut pages_to_rerender = Vec::new();
 			if app_focused {
@@ -608,7 +618,8 @@ async fn enter_redraw_loop(
 					tmux_offset,
 					shms_work,
 					expect_responses,
-					&mut kitty_z_idx
+					&mut kitty_z_idx,
+					&mut flush_frame
 				)
 				.await;
 
@@ -637,7 +648,16 @@ async fn enter_redraw_loop(
 				}
 			}
 
+			// If nothing above ended up writing the frame, then we still need to. And then we finish
+			// up the rest of what `Terminal::draw` does.
+			let finished = flush_frame().and_then(|()| {
+				term.hide_cursor()?;
+				term.swap_buffers();
+				std::io::Write::flush(term.backend_mut())
+			});
+
 			execute!(stdout().lock(), EndSynchronizedUpdate)?;
+			finished?;
 
 			for page_num in pages_to_rerender {
 				to_renderer.send(RenderNotif::PageNeedsReRender(page_num))?;

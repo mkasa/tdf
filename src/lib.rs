@@ -31,6 +31,19 @@ pub fn image_id_base() -> NonZeroU32 {
 	})
 }
 
+/// Returns one of two Kitty image IDs to use for the images we generate on-the-fly while zoomed
+/// in under tmux. They're in the same per-process spirit as [`image_id_base`], but far away from
+/// it so they don't collide with the IDs of the pages themselves.
+///
+/// There are two of them so that callers can alternate: if we transmitted every new zoomed image
+/// under the ID of the one that's currently on screen, the terminal would throw that one away
+/// before the new one is ready to be shown, and the page would flicker every time it's panned.
+#[must_use]
+pub fn zoom_image_id(alternate: bool) -> NonZeroU32 {
+	let id = (image_id_base().get() + 0x007F_F800) % 0x00FF_F000 + 1 + u32::from(alternate);
+	NonZeroU32::new(id).unwrap()
+}
+
 #[derive(PartialEq)]
 pub enum PrerenderLimit {
 	All,

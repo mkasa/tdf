@@ -588,10 +588,11 @@ impl Tui {
 					pages_shown: 1,
 					unused_width: 0
 				};
-				return Self::render_zoomed(
+				let tmux_placeholders = self.tmux_placeholders;
+				let display = Self::render_zoomed(
 					img_area,
 					font_size,
-					self.tmux_placeholders,
+					tmux_placeholders,
 					zoom,
 					img,
 					source,
@@ -601,6 +602,18 @@ impl Tui {
 					cell_w,
 					cell_h
 				);
+
+				// Same reasoning as in `render_single_page`: these cells are about to be
+				// overwritten with placeholders, so don't blank them out first.
+				if tmux_placeholders && let KittyDisplay::DisplayImages(ref imgs) = display {
+					for img in imgs {
+						let covered = Rect::new(img.pos.x, img.pos.y, img.cell_w, img.cell_h)
+							.intersection(frame.area());
+						frame.render_widget(Skip::new(true), covered);
+					}
+				}
+
+				return display;
 			}
 			if let Some(ConvertedImage::Generic { protocol, source }) =
 				self.rendered[self.page].img.as_mut()
@@ -675,8 +688,12 @@ impl Tui {
 				.into_iter()
 				.enumerate()
 				.filter_map(|(idx, (width, _, img))| {
-					let maybe_img =
-						Self::render_single_page(frame, img, Rect { width, ..img_area });
+					let maybe_img = Self::render_single_page(
+						frame,
+						img,
+						Rect { width, ..img_area },
+						self.tmux_placeholders
+					);
 					img_area.x += width;
 					maybe_img.map(|(img, pos, cw, ch)| KittyReadyToDisplay {
 						img: KittyImage::Cached(img),
@@ -700,7 +717,8 @@ impl Tui {
 	fn render_single_page<'img>(
 		frame: &mut Frame<'_>,
 		page_img: &'img mut ConvertedImage,
-		img_area: Rect
+		img_area: Rect,
+		tmux_placeholders: bool
 	) -> Option<(&'img mut MaybeTransferred, Position, u16, u16)> {
 		match page_img {
 			ConvertedImage::Generic {
@@ -717,15 +735,27 @@ impl Tui {
 				px_h: _,
 				cell_h,
 				cell_w
-			} => Some((
-				img,
-				Position {
-					x: img_area.x,
-					y: img_area.y
-				},
-				*cell_w,
-				*cell_h
-			))
+			} => {
+				if tmux_placeholders {
+					// Under tmux, the image is shown through placeholder characters which get
+					// written to exactly these cells right after the frame is. So we tell
+					// ratatui to leave them alone, so that whatever page was being shown in them
+					// stays visible right up until it's overwritten, instead of flashing blank.
+					let covered = Rect::new(img_area.x, img_area.y, *cell_w, *cell_h)
+						.intersection(frame.area());
+					frame.render_widget(Skip::new(true), covered);
+				}
+
+				Some((
+					img,
+					Position {
+						x: img_area.x,
+						y: img_area.y
+					},
+					*cell_w,
+					*cell_h
+				))
+			}
 		}
 	}
 

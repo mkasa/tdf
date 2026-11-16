@@ -1,17 +1,19 @@
 use core::fmt::Display;
 use std::{
+	cell::RefCell,
 	fmt::Write as _,
 	io::{Cursor, Write},
 	num::NonZeroU32,
-	time::{SystemTime, UNIX_EPOCH}
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 };
 
 use crossterm::{
 	cursor::MoveTo,
-	event::EventStream,
+	event::{Event, EventStream, KeyModifiers},
 	execute,
 	terminal::{disable_raw_mode, enable_raw_mode}
 };
+use futures_util::stream::StreamExt as _;
 use image::DynamicImage;
 use kittage::{
 	AsyncInputReader, ImageDimensions, ImageId, NumberOrId, PixelFormat, Verbosity,
@@ -19,6 +21,7 @@ use kittage::{
 	delete::{ClearOrDelete, DeleteConfig, WhichToDelete},
 	display::{CursorMovementPolicy, DisplayConfig, DisplayLocation},
 	error::TransmitError,
+	event_stream::InputErr,
 	image::Image,
 	medium::Medium
 };
@@ -150,21 +153,209 @@ impl<W: Write> Write for DbgWriter<W> {
 	}
 }
 
+/// The bytes that we most recently wrote to the terminal for some kitty graphics command, kept
+/// around so that the command can be sent again if it seems to have gotten lost. See
+/// [`ResponseReader`].
+#[derive(Default)]
+struct SentCommand {
+	bytes: Vec<u8>,
+	// Set if the command was too big to be worth keeping (and re-sending)
+	too_big: bool,
+	// Set if we did end up sending the command more than once
+	resent: bool
+}
+
+impl SentCommand {
+	// Anything bigger than this contains the image data itself, which is slow to send, so a slow
+	// response doesn't mean it got lost. Commands that only refer to an image (by id or by the
+	// name of the shared memory it lives in) are far smaller than this.
+	const MAX_LEN: usize = 4096;
+}
+
+/// Passes everything through to `w`, and takes note of it in `sent`.
+struct RecordingWriter<'sent, W: Write> {
+	w: W,
+	sent: &'sent RefCell<SentCommand>
+}
+
+impl<W: Write> Write for RecordingWriter<'_, W> {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		let written = self.w.write(buf)?;
+
+		let mut sent = self.sent.borrow_mut();
+		if !sent.too_big {
+			if sent.bytes.len() + written > SentCommand::MAX_LEN {
+				sent.too_big = true;
+				sent.bytes = Vec::new();
+			} else {
+				sent.bytes.extend_from_slice(&buf[..written]);
+			}
+		}
+
+		Ok(written)
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		self.w.flush()
+	}
+}
+
+/// How long to wait for the response to a command sent through tmux before sending it again.
+/// Responses normally show up within a few milliseconds.
+const TMUX_RESEND_AFTER: Duration = Duration::from_millis(200);
+
+/// Reads the terminal's responses to our kitty graphics commands out of the stream of input
+/// events. This does the same thing as kittage's implementation of [`AsyncInputReader`] for
+/// [`EventStream`], with a few differences:
+///
+/// - If given the command that the response is for (through `resend`), it sends that command
+///   again whenever no response has started to show up for [`TMUX_RESEND_AFTER`]. This is for
+///   tmux, which silently throws away the commands we pass through it while the outer terminal is
+///   still busy catching up on a lot of output (such as right after we draw a whole page worth of
+///   placeholders). Since the terminal never sees those, it never responds, and the only thing we
+///   can do about it is to say it again.
+/// - Keys that are pressed while we're waiting for a response to start aren't mixed into it.
+/// - It logs what it saw, since this whole thing is otherwise very hard to debug.
+struct ResponseReader<'a> {
+	stream: &'a mut EventStream,
+	resend: Option<&'a RefCell<SentCommand>>
+}
+
+impl AsyncInputReader for ResponseReader<'_> {
+	type Error = InputErr;
+
+	async fn read_esc_delimited_str_with_timeout(
+		&mut self,
+		buf: &mut String,
+		timeout: Duration
+	) -> Result<(), Self::Error> {
+		let start = Instant::now();
+		let deadline = start + timeout;
+		let resend = self.resend.filter(|sent| !sent.borrow().too_big);
+		let mut next_resend = start + TMUX_RESEND_AFTER;
+
+		let mut seen = Vec::new();
+		let mut found_one_esc = false;
+
+		let res = loop {
+			let now = Instant::now();
+			// Once a response has started coming in, the command clearly made it through
+			let wait_until = match resend {
+				Some(_) if !found_one_esc => deadline.min(next_resend),
+				_ => deadline
+			};
+
+			let ev = match tokio::time::timeout(
+				wait_until.saturating_duration_since(now),
+				self.stream.next()
+			)
+			.await
+			{
+				// we're done reading from input
+				Ok(None) => break Ok(()),
+				Ok(Some(Err(e))) => break Err(InputErr::IO(e)),
+				Ok(Some(Ok(ev))) => ev,
+				Err(elapsed) => match resend {
+					Some(sent) if !found_one_esc && Instant::now() < deadline => {
+						log::debug!(
+							"no kitty response after {:?}; sending the command again",
+							start.elapsed()
+						);
+
+						let mut sent = sent.borrow_mut();
+						sent.resent = true;
+						let mut stdout = std::io::stdout().lock();
+						if let Err(e) = stdout.write_all(&sent.bytes).and_then(|()| stdout.flush())
+						{
+							break Err(InputErr::IO(e));
+						}
+
+						next_resend = Instant::now() + TMUX_RESEND_AFTER;
+						continue;
+					}
+					_ => break Err(InputErr::Timeout(elapsed))
+				}
+			};
+
+			if log::log_enabled!(log::Level::Debug) {
+				seen.push(format!("{ev:?}"));
+			}
+
+			match ev {
+				Event::Key(k) =>
+					if let Some(c) = k.code.as_char() {
+						let is_esc = k.modifiers.contains(KeyModifiers::ALT);
+						if is_esc && found_one_esc {
+							break Ok(());
+						}
+						found_one_esc |= is_esc;
+
+						// Anything from before the response starts is just somebody typing
+						if found_one_esc {
+							buf.push(c);
+						}
+					},
+				Event::Paste(s) => match s.split_once('\x1b') {
+					Some((before, _)) => {
+						buf.push_str(before);
+						break Ok(());
+					}
+					None => buf.push_str(&s)
+				},
+				// Anything else isn't part of a response, so there's nothing to do with it
+				_ => ()
+			}
+		};
+
+		match &res {
+			Ok(()) => log::debug!("got kitty response {buf:?} after {:?}", start.elapsed()),
+			Err(e) => log::debug!(
+				"failed to get kitty response ({e}); had {buf:?} so far, from events {seen:#?}"
+			)
+		}
+
+		res
+	}
+}
+
 pub async fn run_action<'es>(
 	action: Action<'_, '_>,
 	ev_stream: &'es mut EventStream,
 	tmux_offset: Option<(u16, u16)>
 ) -> Result<Option<ImageId>, TransmitError<<&'es mut EventStream as AsyncInputReader>::Error>> {
 	if tmux_offset.is_some() {
+		let sent = RefCell::new(SentCommand::default());
 		let writer = DbgWriter {
-			w: TmuxPassthroughWriter::new(std::io::stdout().lock()),
+			w: TmuxPassthroughWriter::new(RecordingWriter {
+				w: std::io::stdout().lock(),
+				sent: &sent
+			}),
 			#[cfg(debug_assertions)]
 			buf: String::new()
 		};
-		action
-			.execute_async(writer, ev_stream)
+
+		let res = action
+			.execute_async(writer, ResponseReader {
+				stream: &mut *ev_stream,
+				resend: Some(&sent)
+			})
 			.await
-			.map(|(_, i)| i)
+			.map(|(_, i)| i);
+
+		if sent.borrow().resent {
+			// If the first one of these was only slow to be answered instead of lost, then
+			// there's another response on its way. We can't let that be interpreted as a bunch
+			// of key presses, so give it a moment to show up and throw it away.
+			let mut late_response = String::new();
+			_ = ResponseReader {
+				stream: ev_stream,
+				resend: None
+			}
+			.read_esc_delimited_str_with_timeout(&mut late_response, Duration::from_millis(50))
+			.await;
+		}
+
+		res
 	} else {
 		let writer = DbgWriter {
 			w: std::io::stdout().lock(),
@@ -172,7 +363,10 @@ pub async fn run_action<'es>(
 			buf: String::new()
 		};
 		action
-			.execute_async(writer, ev_stream)
+			.execute_async(writer, ResponseReader {
+				stream: ev_stream,
+				resend: None
+			})
 			.await
 			.map(|(_, i)| i)
 	}
@@ -254,7 +448,10 @@ async fn run_action_at<'es>(
 		)
 		.unwrap();
 		action
-			.execute_async(writer, ev_stream)
+			.execute_async(writer, ResponseReader {
+				stream: ev_stream,
+				resend: None
+			})
 			.await
 			.map(|(_, i)| i)
 	} else {
@@ -367,8 +564,24 @@ pub async fn display_kitty_images<'es>(
 	tmux_offset: Option<(u16, u16)>,
 	shms_work: bool,
 	expect_responses: bool,
-	last_z_index: &mut i32
+	last_z_index: &mut i32,
+	// Writes the frame that ratatui has rendered (but not yet written) to the terminal. We take
+	// this instead of having the caller do it before calling us because of tmux: there, the
+	// placeholder cells *are* the image, so writing the frame erases whatever page is currently
+	// shown. If we did that before talking to the terminal about the new images (which can take
+	// a while), the page area would sit blank in the meantime and flicker on every page change.
+	// So under tmux we only write the frame once the new images are ready to be shown.
+	flush_frame: &mut dyn FnMut() -> std::io::Result<()>
 ) -> Result<(), DisplayErr<'es>> {
+	let defer_frame = tmux_offset.is_some() && matches!(display, KittyDisplay::DisplayImages(_));
+	if !defer_frame {
+		flush_frame().map_err(|e| {
+			DisplayErr::empty("Couldn't draw to the terminal", TransmitError::Writing(e))
+		})?;
+	}
+	// Only used under tmux; see above
+	let mut placeholders = Vec::new();
+
 	let images = match display {
 		KittyDisplay::NoChange => return Ok(()),
 		KittyDisplay::ClearImages =>
@@ -479,7 +692,7 @@ pub async fn display_kitty_images<'es>(
 
 					image_id.and_then(|image_id| {
 						write_unicode_placeholders(
-							&mut std::io::stdout().lock(),
+							&mut placeholders,
 							image_id.get(),
 							pos,
 							cell_w,
@@ -489,7 +702,9 @@ pub async fn display_kitty_images<'es>(
 					})
 				}
 				KittyImage::Dynamic(dynamic) => {
-					let image_id = crate::image_id_base().saturating_add(page_num as u32);
+					// Not the ID of the image that the last redraw put on screen, so that it stays
+					// visible until the placeholders are switched over to this new one
+					let image_id = crate::zoom_image_id(new_z_index & 1 == 1);
 					let image = if shms_work {
 						let pid = std::process::id();
 						let rn = SystemTime::now()
@@ -547,6 +762,11 @@ pub async fn display_kitty_images<'es>(
 								placement_id: Some(placement_id)
 							};
 
+							// We do want to wait for the terminal to tell us that it got this, even
+							// though we don't need anything out of the response: under tmux,
+							// commands can get lost on the way (see `ResponseReader`), and if this
+							// one does, the placeholders we're about to write would point at an
+							// image that doesn't exist, and the page would just disappear.
 							let transfer = if shms_work && expect_responses {
 								run_action(action, ev_stream, tmux_offset).await
 							} else {
@@ -562,7 +782,7 @@ pub async fn display_kitty_images<'es>(
 								})
 								.and_then(|_| {
 									write_unicode_placeholders(
-										&mut std::io::stdout().lock(),
+										&mut placeholders,
 										placement_id.get(),
 										pos,
 										cell_w,
@@ -666,6 +886,24 @@ pub async fn display_kitty_images<'es>(
 				Ok(()) => err = Err((SmallVec::from([page_num].as_slice()), e)),
 				Err((v, _)) => v.push(page_num)
 			}
+		}
+	}
+
+	if defer_frame {
+		// Now that the terminal has all the images, replace what's on screen in one go.
+		let written = flush_frame().and_then(|()| {
+			let mut stdout = std::io::stdout().lock();
+			stdout.write_all(&placeholders)?;
+			stdout.flush()
+		});
+
+		if let Err(e) = written
+			&& err.is_ok()
+		{
+			err = Err((
+				SmallVec::new(),
+				DisplayErrSource::Transmission(TransmitError::Writing(e))
+			));
 		}
 	}
 

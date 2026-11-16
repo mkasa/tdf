@@ -5,6 +5,8 @@
 - Fixed issue with images clearing/flashing after displaying a certain number on kitty
 - Added support for password-protected (encrypted) documents; tdf now prompts for the password when one is needed
 - Fixed pages being invisible on kitty-protocol terminals that paint an opaque background over the grid (e.g. cmux), by no longer placing images underneath cell backgrounds
+- Fixed flickering when panning around a zoomed-in page under tmux
+- Fixed sporadic "Couldn't transfer image to the terminal" errors (and the accompanying 1-second freeze) under tmux, by re-sending image commands that tmux drops while the terminal is busy
 - (Internal) decreased runtime footprint of tokio runtime
 
 # v0.5.0
