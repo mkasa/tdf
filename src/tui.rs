@@ -9,7 +9,7 @@ use image::DynamicImage;
 use kittage::display::DisplayLocation;
 use ratatui::{
 	Frame,
-	layout::{Constraint, Flex, Layout, Position, Rect},
+	layout::{Constraint, Flex, Layout, Position, Rect, Size},
 	prelude::{Line, Text},
 	style::{Color, Style},
 	symbols::border,
@@ -347,8 +347,8 @@ impl Tui {
 			};
 			shrink_move_two_pass(zoom, dim, pos, zoom_factor, axis_zoom_factor);
 		}
-		let target_px_w = f32::from(img_area.width) * f32::from(font_size.0);
-		let target_px_h = f32::from(img_area.height) * f32::from(font_size.1);
+		let target_px_w = f32::from(img_area.width) * f32::from(font_size.width);
+		let target_px_h = f32::from(img_area.height) * f32::from(font_size.height);
 		let target_aspect = target_px_w / target_px_h;
 
 		if zoom_factor >= 1.0 {
@@ -435,7 +435,7 @@ impl Tui {
 		let zoom_factor = zoom.factor();
 		let source_px_w = source.width() as f32;
 		let source_px_h = source.height() as f32;
-		let source_cells = protocol.area();
+		let source_cells = protocol.size();
 		let source_cell_w = source_cells.width.max(1);
 		let source_cell_h = source_cells.height.max(1);
 
@@ -469,8 +469,8 @@ impl Tui {
 			}
 		}
 
-		let target_px_w = f32::from(img_area.width) * f32::from(font_size.0);
-		let target_px_h = f32::from(img_area.height) * f32::from(font_size.1);
+		let target_px_w = f32::from(img_area.width) * f32::from(font_size.width);
+		let target_px_h = f32::from(img_area.height) * f32::from(font_size.height);
 		let target_aspect = target_px_w / target_px_h;
 
 		let mut crop_w = source_px_w;
@@ -509,12 +509,8 @@ impl Tui {
 
 		let is_tmux = matches!(protocol, Protocol::ITerm2(iterm) if iterm.is_tmux);
 		*protocol = Protocol::ITerm2(
-			Iterm2::new(
-				resized,
-				Rect::new(0, 0, img_area.width, img_area.height),
-				is_tmux
-			)
-			.expect("iTerm2 zoom protocol generation should succeed")
+			Iterm2::new(resized, Size::new(img_area.width, img_area.height), is_tmux)
+				.expect("iTerm2 zoom protocol generation should succeed")
 		);
 		frame.render_widget(Image::new(protocol), img_area);
 	}
@@ -555,7 +551,7 @@ impl Tui {
 			// resize this time), then go through every element in the buffer where any Image would
 			// be written and set to skip it so that ratatui doesn't spend a lot of time diffing it
 			// each re-render
-			frame.render_widget(Skip::new(true), img_area);
+			frame.render_widget(Skip, img_area);
 			return KittyDisplay::NoChange;
 		}
 
@@ -609,7 +605,7 @@ impl Tui {
 					for img in imgs {
 						let covered = Rect::new(img.pos.x, img.pos.y, img.cell_w, img.cell_h)
 							.intersection(frame.area());
-						frame.render_widget(Skip::new(true), covered);
+						frame.render_widget(Skip, covered);
 					}
 				}
 
@@ -743,7 +739,7 @@ impl Tui {
 					// stays visible right up until it's overwritten, instead of flashing blank.
 					let covered = Rect::new(img_area.x, img_area.y, *cell_w, *cell_h)
 						.intersection(frame.area());
-					frame.render_widget(Skip::new(true), covered);
+					frame.render_widget(Skip, covered);
 				}
 
 				Some((
@@ -1181,7 +1177,9 @@ impl Tui {
 							.unwrap();
 
 							self.last_render.rect = Rect::default();
-							Some(InputAction::Redraw)
+							// The screen we come back to is empty, but ratatui doesn't know that,
+							// so it needs to be told to not just draw what changed.
+							Some(InputAction::RedrawFromScratch)
 						}
 						'z' if self.is_kitty => {
 							let (zoom, f_or_f) = match self.zoom {
@@ -1480,6 +1478,9 @@ r:
 
 pub enum InputAction {
 	Redraw,
+	/// Like [`Self::Redraw`], but for when whatever is on the screen can't be relied upon to be
+	/// what we last drew
+	RedrawFromScratch,
 	JumpingToPage(usize),
 	Search(String),
 	Password(String),
