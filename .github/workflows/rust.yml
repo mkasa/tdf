@@ -50,21 +50,25 @@ jobs:
         if: contains(matrix.os, 'ubuntu')
         uses: awalsh128/cache-apt-pkgs-action@latest
         with:
-          packages: libfontconfig1-dev libgoogle-perftools-dev google-perftools
+          # google-perftools (the pprof CLI) is gone in Ubuntu 26.04 and
+          # isn't needed to build
+          packages: libfontconfig1-dev libgoogle-perftools-dev
           version: latest # could be anything
 
       # .rustfmt.toml uses nightly-only options, so fmt runs on nightly
-      # while everything else builds on the pinned stable toolchain
+      # while everything else builds on the pinned stable toolchain.
+      # The nightly is pinned because rustfmt's output changes between
+      # nightlies, which breaks the check without any code change.
       - name: Install clippy and nightly fmt
         run: |
           rustup component add clippy
-          rustup toolchain install nightly --profile minimal --component rustfmt
+          rustup toolchain install nightly-2026-08-13 --profile minimal --component rustfmt
       - name: Clippy
         run: cargo clippy --locked -- -D warnings
       - name: Tests
         run: cargo test --locked
       - name: Check fmt
-        run: cargo +nightly fmt -- --check
+        run: cargo +nightly-2026-08-13 fmt -- --check
       - name: Run benchmarks as tests
         run: cargo test --locked --benches -- adobe_example
 
