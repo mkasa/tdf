@@ -17,7 +17,7 @@ Designed to be performant, very responsive, and work well with even very large P
 ## Installation
 
 1. Get the rust toolchain from [rustup.rs](https://rustup.rs)
-2. Run `cargo install --git https://github.com/itsjunetime/tdf.git`
+2. Run `cargo install --git https://github.com/mkasa/tdf.git`
 
 If you want to use this with `epub`s or `cbz`s, add `--features epub` or `--features cbz` to the command line (or `--features cbz,epub` for both)
 
@@ -32,8 +32,6 @@ If it turns out that you're missing one of these, it will fail to compile and te
 
 The binary should then be found at `./target/release/tdf`.
 
-You can also pull this in via [radicle](https://radicle.xyz) with `rad clone rad:zb11K1XGfQooopqEfwtCMyvbcyK1`
-
 ## Why in the world would you use this?
 
 I dunno. Just for fun, mostly.
@@ -42,6 +40,14 @@ I dunno. Just for fun, mostly.
 
 Yeah, sure. Please do.
 
-Please note, though, that:
-1. No AI-generated or AI-assisted or AI-viewed or AI-anythinged code will be accepted. "AI" is a plague upon this earth and I won't be caught dead pretending it's normal.
-2. All contributions will be treated as licensed under MPL-2.0 :)
+This repository is a fork of [itsjunetime/tdf](https://github.com/itsjunetime/tdf), and the two projects have different contribution policies.
+
+### Upstream (itsjunetime/tdf)
+
+The original author does not accept AI-generated, AI-assisted, or otherwise AI-involved code. If you plan to send a patch upstream, follow their rules and do not submit AI-assisted work there.
+
+### This fork
+
+Much of this fork has been written with AI assistance, and AI-assisted contributions are welcome here as long as you understand what you are submitting. In practice, that means you should be able to write the change yourself given enough time. Small patches of a few lines are fine either way, since they are easy to review.
+
+All contributions will be treated as licensed under MPL-2.0 :)
