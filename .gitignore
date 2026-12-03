@@ -2,3 +2,5 @@
 debug.log
 /.envrc
 /.direnv/
+/target-manylinux
+/dist

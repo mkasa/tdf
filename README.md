@@ -19,6 +19,8 @@ Designed to be performant, very responsive, and work well with even very large P
 ### macOS (Homebrew)
 
 ```sh
+brew tap mkasa/tap
+brew trust mkasa/tap
 brew install mkasa/tap/tdf
 ```
 

@@ -79,7 +79,10 @@ jobs:
       - name: Build in ${{env.BMODE || 'debug'}} mode
         run: cargo build --verbose --locked --profile ${{env.BMODE || 'dev'}}
 
+      # Linux release binaries come from the linux-release job below,
+      # which builds against an older glibc.
       - name: Prepare artifact
+        if: ${{ !contains(matrix.os, 'ubuntu') }}
         shell: bash
         run: |
           mkdir -p dist
@@ -87,16 +90,43 @@ jobs:
           tree dist || ls -la dist
 
       - name: Upload artifacts
+        if: ${{ !contains(matrix.os, 'ubuntu') }}
         uses: actions/upload-artifact@v5
         with:
           name: tdf-${{ matrix.target }}
+          path: dist/tdf*
+
+  # Linux release binaries, built in a manylinux_2_28 container (AlmaLinux 8,
+  # glibc 2.28) so that they run on RHEL 8+ as well as Ubuntu 20.04+.
+  linux-release:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: "ubuntu-latest", arch: "x86_64" }
+          - { os: "ubuntu-24.04-arm", arch: "aarch64" }
+
+    runs-on: ${{ matrix.os }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: scripts/build_manylinux.sh dist/tdf-${{ matrix.arch }}-unknown-linux-gnu
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: tdf-${{ matrix.arch }}-unknown-linux-gnu
           path: dist/tdf*
 
   tag-release:
     name: Release on tag push
     runs-on: ubuntu-slim
     if: github.ref_type == 'tag'
-    needs: test-build
+    needs: [test-build, linux-release]
     steps:
       - uses: actions/download-artifact@v6
         with:
