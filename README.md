@@ -16,6 +16,24 @@ Designed to be performant, very responsive, and work well with even very large P
 
 ## Installation
 
+### macOS (Homebrew)
+
+```sh
+brew install mkasa/tap/tdf
+```
+
+Use the full name `mkasa/tap/tdf`: a plain `brew install tdf` installs the upstream version from homebrew-core.
+
+### Linux (mise)
+
+```sh
+mise use -g github:mkasa/tdf
+```
+
+Prebuilt binaries are available for x86_64 and aarch64. They need `libfontconfig` at runtime, which most desktop distributions already have.
+
+### From source
+
 1. Get the rust toolchain from [rustup.rs](https://rustup.rs)
 2. Run `cargo install --git https://github.com/mkasa/tdf.git`
 
