@@ -1,3 +1,9 @@
+# v0.6.1
+
+- Added a release binary for Intel Macs (`tdf-x86_64-apple-darwin`); `brew install mkasa/tap/tdf` now works there too
+- Releases now come with a `SHA256SUMS` file
+- (Internal) releases are built by a separate workflow, with both macOS binaries on one runner
+
 # v0.6.0
 
 - Added windows support! (thank you to [@jarjk](https://github.com/jarjk) for helping out!)
