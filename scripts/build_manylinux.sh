@@ -2,7 +2,7 @@
 # Build the Linux release binary inside a manylinux_2_28 container
 # (AlmaLinux 8, glibc 2.28), so that it runs on RHEL 8 and later as well as
 # on Ubuntu 20.04+ / Debian 10+. Used by the release job in
-# .github/workflows/rust.yml; to try it locally (from the repository root):
+# .github/workflows/mkasa-release.yml; to try it locally (from the repository root):
 #
 #   docker run --rm -v "$PWD":/src -w /src quay.io/pypa/manylinux_2_28_$(uname -m) \
 #       scripts/build_manylinux.sh <output-file>

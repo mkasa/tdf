@@ -1,0 +1,214 @@
+name: release
+
+# Push a tag such as v0.6.1 to build the binaries, publish a GitHub Release
+# and update the formula in mkasa/homebrew-tap.
+#   Linux:  built in a manylinux_2_28 container (AlmaLinux 8, glibc 2.28), so
+#           one binary per architecture runs on RHEL 8+ and Ubuntu 20.04+.
+#           mise installs these: "github:mkasa/tdf".
+#   macOS:  arm64 and x86_64, both built on one macOS runner. Homebrew
+#           installs these: mkasa/tap/tdf.
+#   Windows: x86_64, as upstream releases it.
+# Running it by hand (workflow_dispatch) is a dry run: it builds, smoke-tests,
+# packages and prints the formula, and publishes nothing.
+# The tag push needs the HOMEBREW_TAP_TOKEN secret (contents:write on
+# mkasa/homebrew-tap); the homebrew job fails without it.
+# Tests, clippy and fmt run in rust.yml, not here.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: build linux-${{ matrix.arch }} (glibc 2.28)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: "ubuntu-latest", arch: "x86_64" }
+          - { os: "ubuntu-24.04-arm", arch: "aarch64" }
+    runs-on: ${{ matrix.os }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: scripts/build_manylinux.sh dist/tdf-${{ matrix.arch }}-unknown-linux-gnu
+      - name: Smoke test
+        run: dist/tdf-${{ matrix.arch }}-unknown-linux-gnu --version
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tdf-${{ matrix.arch }}-unknown-linux-gnu
+          path: dist/tdf-*
+          if-no-files-found: error
+
+  # Both macOS targets build on one runner: macOS runners are scarce, and a
+  # second job can sit in the queue until GitHub gives up on it.
+  macos:
+    name: build darwin-arm64 and darwin-x86_64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      # the toolchain itself comes from rust-toolchain.toml
+      - name: Install the Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --locked --profile production \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+      # The runner is arm64: the arm64 binary runs natively, the x86_64 one
+      # only under Rosetta 2 (when the runner has it).
+      - name: Smoke test
+        run: |
+          file target/*-apple-darwin/production/tdf
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            if [ "$target" = aarch64-apple-darwin ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
+              target/$target/production/tdf --version
+            else
+              echo "Rosetta 2 not available; not running the x86_64 binary"
+            fi
+          done
+      - name: Prepare artifacts
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp target/$target/production/tdf dist/tdf-$target
+          done
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tdf-apple-darwin
+          path: dist/tdf-*
+          if-no-files-found: error
+
+  windows:
+    name: build windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: cargo build --locked --profile production
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          target/production/tdf.exe --version
+          mkdir -p dist
+          cp target/production/tdf.exe dist/tdf-x86_64-pc-windows-msvc.exe
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tdf-x86_64-pc-windows-msvc
+          path: dist/tdf-*
+          if-no-files-found: error
+
+  package:
+    name: checksums and formula
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: tdf-*
+          path: dist
+          merge-multiple: true
+      - name: Check the version
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            if [ "${tag#v}" != "$version" ]; then
+              echo "::error::tag $tag does not match Cargo.toml version $version"
+              exit 1
+            fi
+          else
+            tag="v$version"
+            echo "dry run: packaging as $tag (nothing is published)"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls)" = "$(printf '%s\n' tdf-aarch64-apple-darwin tdf-aarch64-unknown-linux-gnu tdf-x86_64-apple-darwin tdf-x86_64-pc-windows-msvc.exe tdf-x86_64-unknown-linux-gnu)"
+          sha256sum tdf-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Print the Homebrew formula
+        run: scripts/homebrew-formula.sh "$TAG" dist/SHA256SUMS
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: dist
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          case "$GITHUB_REF_NAME" in
+            *alpha*|*beta*|*rc*) pre=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --generate-notes "${pre[@]}"
+
+  homebrew:
+    name: update Homebrew formula
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, 'alpha')
+      && !contains(github.ref, 'beta') && !contains(github.ref, 'rc')
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: dist
+          path: dist
+      - name: Update mkasa/homebrew-tap
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set; cannot update mkasa/homebrew-tap" >&2
+            exit 1
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/mkasa/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          scripts/homebrew-formula.sh "$GITHUB_REF_NAME" dist/SHA256SUMS > tap/Formula/tdf.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tdf.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged"
+            exit 0
+          fi
+          git commit -m "tdf $GITHUB_REF_NAME"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD; then
+              exit 0
+            fi
+            echo "push failed (attempt $i), rebasing and retrying"
+            sleep $((i * 5))
+            git pull --rebase
+          done
+          echo "::error::failed to push to mkasa/homebrew-tap after 5 attempts" >&2
+          exit 1
